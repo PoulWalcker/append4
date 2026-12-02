@@ -12,6 +12,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Foreign
 import Foreign.C
+import System.Directory
 
 data Environment
 data Transaction
@@ -22,6 +23,7 @@ type DB = CUInt
 
 data Error = Error CInt String deriving Show
 instance Exception Error
+data Usage = Usage { mapBytes :: Integer, usedBytes :: Integer } deriving (Eq, Show)
 
 foreign import ccall unsafe "mdb_env_create" envCreate :: Ptr Env -> IO CInt
 foreign import ccall safe "mdb_env_open" envOpen :: Env -> CString -> CUInt -> CUInt -> IO CInt
@@ -29,6 +31,8 @@ foreign import ccall safe "mdb_env_close" close :: Env -> IO ()
 foreign import ccall unsafe "mdb_env_set_mapsize" setMapSizeRaw :: Env -> CSize -> IO CInt
 foreign import ccall unsafe "mdb_env_set_maxdbs" setMaxDBs :: Env -> CUInt -> IO CInt
 foreign import ccall unsafe "mdb_env_set_maxreaders" setMaxReaders :: Env -> CUInt -> IO CInt
+foreign import ccall unsafe "mdb_env_info" envInfo :: Env -> Ptr () -> IO CInt
+foreign import ccall unsafe "mdb_env_stat" envStat :: Env -> Ptr () -> IO CInt
 foreign import ccall unsafe "mdb_env_get_maxkeysize" maxKeySize :: Env -> IO CInt
 foreign import ccall safe "mdb_env_sync" syncRaw :: Env -> CInt -> IO CInt
 foreign import ccall safe "mdb_txn_begin" beginRaw :: Env -> Txn -> CUInt -> Ptr Txn -> IO CInt
@@ -65,6 +69,36 @@ setMapSize env bytes = do
  when (bytes <= 0 || bytes > toInteger (maxBound :: CSize)) $ fail "Append4: invalid LMDB map size"
  setMapSizeRaw env (fromInteger bytes) >>= check
 
+usage :: Env -> IO Usage
+usage env = allocaBytes #{size MDB_envinfo} $ \info -> allocaBytes #{size MDB_stat} $ \stat -> do
+ envInfo env info >>= check
+ envStat env stat >>= check
+ mapped <- #{peek MDB_envinfo, me_mapsize} info :: IO CSize
+ lastPage <- #{peek MDB_envinfo, me_last_pgno} info :: IO CSize
+ page <- #{peek MDB_stat, ms_psize} stat :: IO CUInt
+ pure (Usage (toInteger mapped) ((toInteger lastPage+1)*toInteger page))
+
+-- Windows extends the data file to the map size, so the file size is not the
+-- data size. Capacity follows LMDB's used pages, which also shrinks such files.
+capacityFor :: Integer -> Integer -> Integer -> Integer
+capacityFor initial limit used = min limit (max initial (roundMebibyte (2*used)))
+conversionCapacity :: Integer -> Integer -> Integer -> Integer
+conversionCapacity initial limit used = capacityFor initial limit (2*used)
+roundMebibyte :: Integer -> Integer
+roundMebibyte bytes = (bytes+1048575) `div` 1048576 * 1048576
+
+openSized :: FilePath -> Integer -> Integer -> IO (Env,Integer)
+openSized path initial limit = mask_ $ do
+ exists <- doesFileExist path
+ size <- if exists then getFileSize path else pure 0
+ env <- open path (min limit (max initial (roundMebibyte size)))
+ flip onException (close env) $ do
+  Usage mapped used <- usage env
+  let capacity = capacityFor initial limit used
+  when (used > limit) $ fail "Append4: database exceeds configured LMDB capacity"
+  unless (capacity == mapped) $ setMapSize env capacity
+  (,) env . mapBytes <$> usage env
+
 -- Only for an immutable backup or an externally locked, stopped store. NOLOCK
 -- avoids creating/changing lock files while a backup inventory is verified.
 openOffline :: FilePath -> IO Env
@@ -95,6 +129,15 @@ write env action = mask_ $ do
  result <- action txn `onException` abort txn
  commit txn
  pure result
+
+-- Only for a private environment without readers and a replayable action.
+writeGrowing :: Env -> Integer -> (Txn -> IO a) -> IO a
+writeGrowing env limit action = write env action `catch` \(err :: Error) -> do
+ current <- mapBytes <$> usage env
+ let next = min limit (current*2)
+ if not (isMapFull err) || next <= current then throwIO err else do
+  setMapSize env next
+  writeGrowing env limit action
 
 openDB :: Txn -> String -> IO DB
 openDB txn name = withCString name $ \key -> alloca $ \out -> do
