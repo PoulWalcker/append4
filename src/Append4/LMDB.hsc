@@ -4,6 +4,9 @@
 module Append4.LMDB where
 
 #include "lmdb.h"
+#ifdef mingw32_HOST_OS
+#include <windows.h>
+#endif
 
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', readTVar, retry)
 import Control.Exception
@@ -91,13 +94,27 @@ openSized :: FilePath -> Integer -> Integer -> IO (Env,Integer)
 openSized path initial limit = mask_ $ do
  exists <- doesFileExist path
  size <- if exists then getFileSize path else pure 0
- env <- open path (min limit (max initial (roundMebibyte size)))
- flip onException (close env) $ do
+ let current = min limit (max initial (roundMebibyte size))
+ env <- open path current
+ sized <- try $ flip onException (close env) $ do
   Usage mapped used <- usage env
   let capacity = capacityFor initial limit used
   when (used > limit) $ fail "Append4: database exceeds configured LMDB capacity"
   unless (capacity == mapped) $ setMapSize env capacity
-  (,) env . mapBytes <$> usage env
+  mapBytes <$> usage env
+ case sized of
+  Right capacity -> pure (env,capacity)
+  Left err | mappedElsewhere err -> do
+   kept <- open path current
+   flip onException (close kept) $ (,) kept . mapBytes <$> usage kept
+  Left err -> throwIO err
+
+mappedElsewhere :: Error -> Bool
+#ifdef mingw32_HOST_OS
+mappedElsewhere (Error code _) = code == #{const ERROR_USER_MAPPED_FILE}
+#else
+mappedElsewhere _ = False
+#endif
 
 growOnFull :: Env -> TVar (Bool,Int) -> IORef Integer -> Integer -> IO a -> IO a
 growOnFull env readers capacity limit attempt = attempt `catch` \err -> do

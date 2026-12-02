@@ -264,7 +264,14 @@ capacity path = do
   pad w (256*mib)
   bracket (N.openStore w) N.closeStore (const (pure ()))
   shrunk <- getFileSize w
-  pure (all (\(mapped,file) -> mapped==file && file==16*mib) cycles && shrunk==16*mib)
+  pad w (256*mib)
+  kept <- bracket (L.openOffline w) L.close $ \_ ->
+   bracket (L.openSized w (16*mib) (64*1024*mib)) (L.close . fst) (pure . snd)
+  healed <- bracket (N.openStore w) N.closeStore N.mapCapacity
+  let steady = all (\(mapped,file) -> mapped==file && file==16*mib) cycles
+      shrinks = shrunk==16*mib && healed==16*mib
+      keptWhileMapped = kept==256*mib
+  pure (steady && shrinks && keptWhileMapped)
  pure $ object
   [ "reopenStable" .= (kvCapacities==replicate 5 (16*mib) && storeCapacities==replicate 5 (16*mib))
   , "convertCapacity" .= (L.mapBytes converted==16*mib && L.conversionCapacity (16*mib) (64*1024*mib) (10*mib)==40*mib
