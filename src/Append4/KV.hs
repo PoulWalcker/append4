@@ -60,7 +60,7 @@ data Local = Local ThreadId DB.Txn (IORef Stage)
 data Store = Store
  { environment :: DB.Env, databases :: Databases, options :: Options
  , commands :: TQueue Command, health :: TVar (Maybe SomeException), closing :: TVar Bool
- , readers :: TVar (Bool,Int), mapBytes :: IORef Integer, writer :: Async ()
+ , readers :: TVar DB.ReaderGate, mapBytes :: IORef DB.Bytes, writer :: Async ()
  , author :: MVar (), local :: IORef (Maybe Local), keyLimit :: Int }
 
 integerAtom :: Integer -> Value
@@ -90,7 +90,7 @@ openStoreWith config path = mask_ $ do
  createDirectoryIfMissing True (takeDirectory path)
  lock <- tryLockFile (path <.> "lock") Exclusive >>= maybe (fail "Append4: store already open") pure
  flip onException (unlockFile lock) $ do
-  (env,capacity) <- DB.openSized path (initialMapBytes config) (maximumMapBytes config)
+  (env,capacity) <- DB.openSized path (limitsOf config)
   flip onException (DB.close env) $ do
    dbs <- runInBoundThread $ DB.write env $ \txn -> do
     dbs <- Databases <$> S.open txn "state" <*> S.open txn "receipts"
@@ -108,7 +108,7 @@ openStoreWith config path = mask_ $ do
    queue <- newTQueueIO
    failed <- newTVarIO Nothing
    stopped <- newTVarIO False
-   access <- newTVarIO (False,0)
+   access <- newTVarIO (DB.ReaderGate False 0)
    capacityRef <- newIORef capacity
    mutex <- newMVar ()
    working <- newIORef Nothing
@@ -119,8 +119,11 @@ openStoreWith config path = mask_ $ do
    putMVar start store
    pure store
 
-mapCapacity :: Store -> IO Integer
+mapCapacity :: Store -> IO DB.Bytes
 mapCapacity = readIORef . mapBytes
+
+limitsOf :: Options -> DB.MapLimits
+limitsOf config = DB.MapLimits (DB.Bytes (initialMapBytes config)) (DB.Bytes (maximumMapBytes config))
 
 ensureOpen :: Store -> STM ()
 ensureOpen store = do
@@ -135,10 +138,10 @@ withReader store action = bracket_ acquire release $
  where
  acquire = atomically $ do
   ensureOpen store
-  (resizing,count) <- readTVar (readers store)
-  check (not resizing)
-  writeTVar (readers store) (False,count+1)
- release = atomically $ modifyTVar' (readers store) (\(busy,n) -> (busy,n-1))
+  gate <- readTVar (readers store)
+  check (not (DB.resizing gate))
+  writeTVar (readers store) gate { DB.active = DB.active gate + 1 }
+ release = atomically $ modifyTVar' (readers store) (\gate -> gate { DB.active = DB.active gate - 1 })
 
 databaseFor :: Store -> Text -> S.DB
 databaseFor store key
@@ -206,7 +209,7 @@ runWriter store = loop where
  loop = do
   command <- atomically (readTQueue (commands store))
   case command of
-   Close -> atomically $ readTVar (readers store) >>= check . ((==0) . snd)
+   Close -> atomically $ readTVar (readers store) >>= check . (==0) . DB.active
    Barrier reply -> do
     failure <- readTVarIO (health store)
     atomically (putTMVar reply (maybe (Right ()) Left failure))
@@ -223,7 +226,7 @@ runWriter store = loop where
 
 commitWithGrowth :: Store -> Transaction -> Maybe Integer -> IO Outcome
 commitWithGrowth store tx expected = DB.growOnFull (environment store) (readers store) (mapBytes store)
- (maximumMapBytes (options store)) (commitTransaction store tx expected)
+ (DB.ceilingMap (limitsOf (options store))) (commitTransaction store tx expected)
 
 commitTransaction :: Store -> Transaction -> Maybe Integer -> IO Outcome
 commitTransaction store submitted expected = DB.write (environment store) $ \txn -> do

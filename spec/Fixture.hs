@@ -201,7 +201,7 @@ checks path = do
   , "immutableBackupRead" .= (offline==Just (String "closed") && backupBefore==backupAfter && not offlineLock && not nativeLock)
   , "failedCommit" .= (failed && admissionFailed && closeFailed && M.null (A.entries intact))
   , "mapGrowth" .= (grew==Just (String (T.replicate 200000 "y")) && runCount==1
-     && regrown==replicate 2 (L.capacityFor 131072 (8*1024*1024) (L.usedBytes grown)))
+     && regrown==replicate 2 (L.capacityFor (limits 131072 (8*mib)) (L.used grown)))
   , "boundedTransientStorage" .= (null retained && isNothing old && isNothing live && transientBytes<2*1024*1024)
   , "historyPolicy" .= policyRejected
   , "legacyRejected" .= legacyRejected
@@ -218,6 +218,12 @@ loadCheck path = bracket (A.openStoreWith A.defaultOptions { A.historyPolicy = A
 
 mib :: Integer
 mib = 1024*1024
+
+size :: Integer -> L.Bytes
+size = L.Bytes
+
+limits :: Integer -> Integer -> L.MapLimits
+limits initial ceiling = L.MapLimits (size initial) (size ceiling)
 pad :: FilePath -> Integer -> IO ()
 pad path bytes = withFile path ReadWriteMode (`hSetFileSize` bytes)
 offlineUsage :: FilePath -> IO L.Usage
@@ -245,13 +251,13 @@ capacity path = do
  bulkRows <- N.offlineValues (path<.>"bulk-converted") "row/"
  let legacy = path<.>"legacy"
      document = object [K.fromString ("field"++show i) .= i | i <- [1..20000 :: Int]]
- bracket (L.open legacy (64*mib)) L.close $ \env -> L.write env $ \txn -> do
+ bracket (L.open legacy (size (64*mib))) L.close $ \env -> L.write env $ \txn -> do
   [state,_,_,_,meta] <- mapM (F.open True txn) ["state","receipts","expiry","audit","metadata"]
   F.putValue txn state "document" document
   F.putValue txn meta "format" (toJSON ("append4-lmdb-1" :: T.Text,"KeepHistory" :: T.Text))
- legacyStart <- L.conversionCapacity 131072 (64*mib) . L.usedBytes <$> offlineUsage legacy
+ legacyStart <- L.conversionCapacity (limits 131072 (64*mib)) . L.used <$> offlineUsage legacy
  A.convertLegacyStorage A.defaultOptions { A.initialMapBytes = 131072, A.maximumMapBytes = 64*mib } legacy (path<.>"typed")
- legacyEnd <- L.mapBytes <$> offlineUsage (path<.>"typed")
+ legacyEnd <- L.mapped <$> offlineUsage (path<.>"typed")
  legacyDocument <- A.getOfflineValue (path<.>"typed") "document"
  windows <- if os /= "mingw32" then pure True else do
   let w = path<.>"windows"
@@ -260,24 +266,24 @@ capacity path = do
    N.putValue s (T.pack (show i)) (F.TextAtom "x")
    mapped <- N.mapCapacity s
    N.closeStore s
-   (,) mapped <$> getFileSize w
+   (,) mapped . size <$> getFileSize w
   pad w (256*mib)
   bracket (N.openStore w) N.closeStore (const (pure ()))
   shrunk <- getFileSize w
   pad w (256*mib)
   kept <- bracket (L.openOffline w) L.close $ \_ ->
-   bracket (L.openSized w (16*mib) (64*1024*mib)) (L.close . fst) (pure . snd)
+   bracket (L.openSized w (limits (16*mib) (64*1024*mib))) (L.close . fst) (pure . snd)
   healed <- bracket (N.openStore w) N.closeStore N.mapCapacity
-  let steady = all (\(mapped,file) -> mapped==file && file==16*mib) cycles
-      shrinks = shrunk==16*mib && healed==16*mib
-      keptWhileMapped = kept==256*mib
+  let steady = all (\(mapped,file) -> mapped==file && file==size (16*mib)) cycles
+      shrinks = shrunk==16*mib && healed==size (16*mib)
+      keptWhileMapped = kept==size (256*mib)
   pure (steady && shrinks && keptWhileMapped)
  pure $ object
-  [ "reopenStable" .= (kvCapacities==replicate 5 (16*mib) && storeCapacities==replicate 5 (16*mib))
-  , "convertCapacity" .= (L.mapBytes converted==16*mib && L.conversionCapacity (16*mib) (64*1024*mib) (10*mib)==40*mib
-     && L.conversionCapacity 131072 (64*mib) (100*mib)==64*mib && L.capacityFor 131072 (8*mib) (300*1024)==mib)
+  [ "reopenStable" .= (kvCapacities==replicate 5 (size (16*mib)) && storeCapacities==replicate 5 (size (16*mib)))
+  , "convertCapacity" .= (L.mapped converted==size (16*mib) && L.conversionCapacity (limits (16*mib) (64*1024*mib)) (size (10*mib))==size (40*mib)
+     && L.conversionCapacity (limits 131072 (64*mib)) (size (100*mib))==size (64*mib) && L.capacityFor (limits 131072 (8*mib)) (size (300*1024))==size mib)
   , "bulkGrowth" .= (M.fromList bulkRows==M.map F.TextAtom rows && legacyEnd>legacyStart && legacyDocument==Just document)
   , "windowsFileSize" .= windows
-  , "observed" .= object ["kvCapacities" .= kvCapacities,"storeCapacities" .= storeCapacities
-     ,"convertedMapBytes" .= L.mapBytes converted,"legacyStart" .= legacyStart,"legacyEnd" .= legacyEnd]
+  , "observed" .= object ["kvCapacities" .= map L.byteCount kvCapacities,"storeCapacities" .= map L.byteCount storeCapacities
+     ,"convertedMapBytes" .= L.byteCount (L.mapped converted),"legacyStart" .= L.byteCount legacyStart,"legacyEnd" .= L.byteCount legacyEnd]
   ]
