@@ -78,8 +78,6 @@ usage env = allocaBytes #{size MDB_envinfo} $ \info -> allocaBytes #{size MDB_st
  page <- #{peek MDB_stat, ms_psize} stat :: IO CUInt
  pure (Usage (toInteger mapped) ((toInteger lastPage+1)*toInteger page))
 
--- Windows extends the data file to the map size, so the file size is not the
--- data size. Capacity follows LMDB's used pages, which also shrinks such files.
 capacityFor :: Integer -> Integer -> Integer -> Integer
 capacityFor initial limit used = min limit (max initial (roundMebibyte (2*used)))
 conversionCapacity :: Integer -> Integer -> Integer -> Integer
@@ -130,7 +128,6 @@ write env action = mask_ $ do
  commit txn
  pure result
 
--- Only for a private environment without readers and a replayable action.
 writeGrowing :: Env -> Integer -> (Txn -> IO a) -> IO a
 writeGrowing env limit action = write env action `catch` \(err :: Error) -> do
  current <- mapBytes <$> usage env

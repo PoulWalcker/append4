@@ -223,7 +223,6 @@ pad path bytes = withFile path ReadWriteMode (`hSetFileSize` bytes)
 offlineUsage :: FilePath -> IO L.Usage
 offlineUsage path = bracket (L.openOffline path) L.close L.usage
 
--- Padding stands in for Windows, where LMDB extends the file to the map size.
 capacity :: FilePath -> IO Value
 capacity path = do
  let kv = path<.>"kv"; v2 = path<.>"v2"
