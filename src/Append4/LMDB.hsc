@@ -5,12 +5,14 @@ module Append4.LMDB where
 
 #include "lmdb.h"
 
+import Control.Concurrent.STM (TVar, atomically, modifyTVar', readTVar, retry)
 import Control.Exception
 import Control.Monad
 import qualified Data.ByteString as B
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Foreign
+import Data.IORef
 import Foreign.C
 import System.Directory
 
@@ -96,6 +98,18 @@ openSized path initial limit = mask_ $ do
   when (used > limit) $ fail "Append4: database exceeds configured LMDB capacity"
   unless (capacity == mapped) $ setMapSize env capacity
   (,) env . mapBytes <$> usage env
+
+growOnFull :: Env -> TVar (Bool,Int) -> IORef Integer -> Integer -> IO a -> IO a
+growOnFull env readers capacity limit attempt = attempt `catch` \err -> do
+ old <- readIORef capacity
+ let next = min limit (old*2)
+ if not (isMapFull err) || next <= old then throwIO err else do
+  bracket_ (atomically $ modifyTVar' readers (\(_,n) -> (True,n)))
+   (atomically $ modifyTVar' readers (\(_,n) -> (False,n))) $ do
+    atomically $ readTVar readers >>= \(_,n) -> unless (n == 0) retry
+    setMapSize env next
+    writeIORef capacity next
+  growOnFull env readers capacity limit attempt
 
 -- Only for an immutable backup or an externally locked, stopped store. NOLOCK
 -- avoids creating/changing lock files while a backup inventory is verified.

@@ -222,16 +222,8 @@ runWriter store = loop where
     loop
 
 commitWithGrowth :: Store -> Transaction -> Maybe Integer -> IO Outcome
-commitWithGrowth store tx expected = commitTransaction store tx expected `catch` \(err :: DB.Error) -> do
- old <- readIORef (mapBytes store)
- let next = min (maximumMapBytes (options store)) (old*2)
- if not (DB.isMapFull err) || next <= old then throwIO err else do
-  bracket_ (atomically $ modifyTVar' (readers store) (\(_,n) -> (True,n)))
-   (atomically $ modifyTVar' (readers store) (\(_,n) -> (False,n))) $ do
-    atomically $ readTVar (readers store) >>= check . ((==0) . snd)
-    DB.setMapSize (environment store) next
-    writeIORef (mapBytes store) next
-  commitWithGrowth store tx expected
+commitWithGrowth store tx expected = DB.growOnFull (environment store) (readers store) (mapBytes store)
+ (maximumMapBytes (options store)) (commitTransaction store tx expected)
 
 commitTransaction :: Store -> Transaction -> Maybe Integer -> IO Outcome
 commitTransaction store submitted expected = DB.write (environment store) $ \txn -> do
