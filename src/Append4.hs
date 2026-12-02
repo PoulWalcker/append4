@@ -394,14 +394,12 @@ convertLegacyStorage :: Options -> FilePath -> FilePath -> IO ()
 convertLegacyStorage config source destination = do
  exists <- doesFileExist destination
  when exists (fail "Typed migration destination already exists")
- bytes <- getFileSize source
- -- Virtual address space only; pages are allocated as written. This conversion
- -- is one transaction, so allocation failure leaves the old source authoritative.
- let capacity=min (maximumMapBytes config) (max (initialMapBytes config) (bytes*64))
  bracket (DB.openOffline source) DB.close $ \old ->
-  bracket (DB.begin old True) DB.abort $ \input ->
+  bracket (DB.begin old True) DB.abort $ \input -> do
+   used <- DB.usedBytes <$> DB.usage old
+   let capacity=DB.conversionCapacity (initialMapBytes config) (maximumMapBytes config) used
    bracket (DB.open destination capacity) DB.close $ \new -> runInBoundThread $ do
-    DB.write new $ \output -> forM_ ["state","receipts","expiry","audit","metadata"] $ \name -> do
+    DB.writeGrowing new (maximumMapBytes config) $ \output -> forM_ ["state","receipts","expiry","audit","metadata"] $ \name -> do
      from <- DB.existingDB input name
      to <- F.open False output name
      rows <- DB.scan input from "" Nothing Nothing maxBound
