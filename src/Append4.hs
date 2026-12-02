@@ -5,7 +5,7 @@ module Append4
  , HistoryPolicy(..), Options(..), defaultOptions, openStore, openStoreWith
  , closeStore, submit, flush, await, readSnapshot, snapshotAt, history, historyPage
  , transaction, getValue, putValue, deleteValue, values, rangeValues, afterCommit
- , getOfflineValue, isLegacyStorage, convertLegacyStorage ) where
+ , getOfflineValue, isLegacyStorage, convertLegacyStorage, mapCapacity ) where
 
 import qualified Append4.Flat as F
 import qualified Append4.LMDB as DB
@@ -89,11 +89,7 @@ openStoreWith config path = mask_ $ do
  createDirectoryIfMissing True (takeDirectory path)
  lock <- tryLockFile (path <.> "lock") Exclusive >>= maybe (fail "Append4: store already open") pure
  flip onException (unlockFile lock) $ do
-  exists <- doesFileExist path
-  size <- if exists then getFileSize path else pure 0
-  let capacity = min (maximumMapBytes config) (max (initialMapBytes config) (((size*2+4095) `div` 4096)*4096))
-  when (size > maximumMapBytes config) $ fail "Append4: database exceeds configured LMDB capacity"
-  env <- DB.open path capacity
+  (env,capacity) <- DB.openSized path (initialMapBytes config) (maximumMapBytes config)
   flip onException (DB.close env) $ do
    dbs <- runInBoundThread $ DB.write env $ \txn -> do
     rawMeta <- DB.openDB txn "metadata"
@@ -124,6 +120,9 @@ openStoreWith config path = mask_ $ do
    let store = Store env dbs config queue failed stopped access capacityRef worker mutex working limit
    putMVar start store
    pure store
+
+mapCapacity :: Store -> IO Integer
+mapCapacity = readIORef . mapBytes
 
 ensureOpen :: Store -> STM ()
 ensureOpen store = do
